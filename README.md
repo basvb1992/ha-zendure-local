@@ -14,15 +14,15 @@ control logic instead of reinventing it.
 - **No cloud round-trip.** Every command is a direct HTTP request to the
   device on your own network -- no dependency on Zendure's servers being up,
   reachable, or fast enough for a real-time energy management loop.
-- **A real dead-man timer.** The ZenSDK API itself has no command lease: a
-  non-zero setpoint can survive a Home Assistant restart or a LAN failure
-  indefinitely. This integration adds its own -- a battery HA is actively
-  controlling neutralizes itself if no fresh instruction arrives within a
-  bounded window (see "Safety model" below).
+- **HA-side command timeout.** While Home Assistant is running and can reach
+  the device, the integration attempts to neutralize an active command after
+  instructions stop. This is not a device-side lease: a crash, power loss or
+  network failure can prevent the zero command from reaching the battery.
 - **Phase-current-aware.** Every command is clamped against your own live
   smart-meter (P1) reading for that battery's phase before it is ever sent,
-  so the integration can never push a phase over its safe current limit --
-  regardless of what any higher-level automation asks for.
+  to limit the effect of its own battery commands. Meter latency, other loads,
+  communication failures and device behavior mean it cannot guarantee a
+  whole-house current limit or replace electrical protection.
 
 ## What this integration does *not* do
 
@@ -120,15 +120,15 @@ configure correctly.
 - **Every command is clamped against live phase data.** No fresh P1
   power/current reading for this battery's phase within the freshness
   window means zero power is allowed, in either direction, full stop.
-- **Dead-man timer.** Control neutralizes itself if no external instruction
-  refreshes it within a bounded window -- a supervising automation that
-  writes a setpoint on every cycle keeps control indefinitely; one that
-  stops running (crashed, disabled, HA restarted) loses control
-  automatically, it is never a manual, remembered state.
+- **HA-side timeout.** If external instructions stop, the running integration
+  attempts a zero command after the timeout. A graceful HA shutdown also
+  attempts a zero command. Neither is guaranteed if HA crashes or cannot
+  communicate with the battery; a previous non-zero setpoint may persist.
+  Independent, appropriately rated electrical protection remains essential.
 - **Never persisted.** `control_enabled` always starts `False` after a
-  Home Assistant restart. The device does not resume whatever it was doing
-  before -- you must re-enable control explicitly (or let your own
-  automation do so).
+  Home Assistant restart. HA does not automatically resume issuing commands;
+  this does not prove that the physical device cleared a previous setpoint.
+  Control must be explicitly re-enabled by the operator or automation.
 - **Minimum SOC / full-battery guards** independently block discharge below
   the device's own reported minimum SOC and charge at/above 100%, regardless
   of what is requested.
