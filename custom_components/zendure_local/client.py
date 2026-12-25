@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from aiohttp import ClientError, ClientSession
+from aiohttp import ClientError, ClientSession, ServerDisconnectedError
 
 from .const import HTTP_TIMEOUT_SECONDS
 
@@ -19,6 +19,14 @@ class ZendureLocalResponseError(ZendureLocalError):
     """Raised when the local device returns an invalid response."""
 
 
+async def _retry_once_on_disconnect(make_request):
+    """Retry one dropped keep-alive connection within the operation's HTTP budget."""
+    try:
+        return await make_request()
+    except ServerDisconnectedError:
+        return await make_request()
+
+
 class ZendureLocalClient:
     def __init__(self, session: ClientSession, host: str) -> None:
         self._session = session
@@ -31,20 +39,29 @@ class ZendureLocalClient:
         return f"http://{self.host}"
 
     async def async_get_properties(self) -> dict:
+        async def _request():
+            async with self._session.get(
+                f"{self.base_url}/properties/report"
+            ) as response:
+                if response.status != 200:
+                    raise ZendureLocalResponseError(
+                        f"Device returned HTTP {response.status}"
+                    )
+                return await response.json(content_type=None)
+
         try:
             async with asyncio.timeout(HTTP_TIMEOUT_SECONDS):
-                async with self._session.get(
-                    f"{self.base_url}/properties/report"
-                ) as response:
-                    if response.status != 200:
-                        raise ZendureLocalResponseError(
-                            f"Device returned HTTP {response.status}"
-                        )
-                    payload = await response.json(content_type=None)
+                payload = await _retry_once_on_disconnect(_request)
         except ZendureLocalResponseError:
             raise
-        except (TimeoutError, ClientError, ValueError) as err:
-            raise ZendureLocalConnectionError(str(err)) from err
+        except TimeoutError as err:
+            raise ZendureLocalConnectionError(
+                f"properties/report timed out ({HTTP_TIMEOUT_SECONDS:g}s HTTP budget)"
+            ) from err
+        except (ClientError, ValueError) as err:
+            raise ZendureLocalConnectionError(
+                f"properties/report failed ({type(err).__name__}): {err}"
+            ) from err
         if not isinstance(payload, dict):
             raise ZendureLocalResponseError(
                 "Properties response must be a JSON object"
@@ -77,19 +94,31 @@ class ZendureLocalClient:
         leave a latched limit behind.
         """
         body = {"sn": serial, "properties": dict(properties)}
+
+        async def _request():
+            async with self._session.post(
+                f"{self.base_url}/properties/write",
+                json=body,
+            ) as response:
+                if response.status != 200:
+                    raise ZendureLocalResponseError(
+                        f"Device returned HTTP {response.status}"
+                    )
+                return await response.json(content_type=None)
+
         try:
             async with asyncio.timeout(HTTP_TIMEOUT_SECONDS):
-                async with self._session.post(
-                    f"{self.base_url}/properties/write",
-                    json=body,
-                ) as response:
-                    if response.status != 200:
-                        raise ZendureLocalResponseError(
-                            f"Device returned HTTP {response.status}"
-                        )
-                    payload = await response.json(content_type=None)
+                payload = await _retry_once_on_disconnect(_request)
         except ZendureLocalResponseError:
             raise
-        except (TimeoutError, ClientError, ValueError) as err:
-            raise ZendureLocalConnectionError(str(err)) from err
-        return payload if isinstance(payload, dict) else {}
+        except TimeoutError as err:
+            raise ZendureLocalConnectionError(
+                f"properties/write timed out ({HTTP_TIMEOUT_SECONDS:g}s HTTP budget)"
+            ) from err
+        except (ClientError, ValueError) as err:
+            raise ZendureLocalConnectionError(
+                f"properties/write failed ({type(err).__name__}): {err}"
+            ) from err
+        if not isinstance(payload, dict):
+            raise ZendureLocalResponseError("Properties write response must be a JSON object")
+        return payload

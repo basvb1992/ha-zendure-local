@@ -43,7 +43,7 @@ class BatteryModelProfile:
             "input_limit_w": _number(properties.get("inputLimit")),
             "output_limit_w": _number(properties.get("outputLimit")),
             "ac_mode": _number(properties.get("acMode")),
-            "minimum_soc": _number(properties.get("minSoc")),
+            "minimum_soc": _tenths_of_percent(properties.get("minSoc")),
             "charge_max_limit_w": _number(
                 properties.get("chargeMaxLimit")
             ),
@@ -55,6 +55,12 @@ class BatteryModelProfile:
             "rssi": _number(properties.get("rssi")),
             "raw_property_count": len(properties),
         }
+
+
+def _tenths_of_percent(value) -> float | None:
+    """ZenSDK SOC limits use tenths of a percent on the verified Mix AC+ profile."""
+    parsed = _number(value)
+    return None if parsed is None else parsed / 10.0
 
 
 def _number(value) -> float | None:

@@ -15,6 +15,9 @@ package.__path__ = [str(component_path)]
 sys.modules[package.__name__] = package
 aiohttp = types.ModuleType("aiohttp")
 aiohttp.ClientError = type("ClientError", (Exception,), {})
+aiohttp.ServerDisconnectedError = type(
+    "ServerDisconnectedError", (aiohttp.ClientError,), {}
+)
 aiohttp.ClientSession = object
 sys.modules.setdefault("aiohttp", aiohttp)
 for name in ("const", "profiles", "client", "validation"):
@@ -117,6 +120,14 @@ class ZendureLocalProfileTests(unittest.TestCase):
 
         self.assertEqual(result["charge_max_limit_w"], 3000)
         self.assertEqual(result["inverter_max_power_w"], 800)
+
+    def test_mix_minimum_soc_decodes_tenths_without_rescaling_current_soc(self):
+        profile = profiles.get_profile("zendure_solarflow_3000_mix_ac_plus")
+        for raw, expected in ((50, 5.0), (500, 50.0), (0, 0.0), (None, None)):
+            with self.subTest(raw=raw):
+                result = profile.normalize({"minSoc": raw, "electricLevel": 80})
+                self.assertEqual(result["minimum_soc"], expected)
+                self.assertEqual(result["state_of_charge"], 80)
 
     def test_unknown_profile_falls_back_to_generic_read_only(self):
         profile = profiles.get_profile("not_a_real_profile")

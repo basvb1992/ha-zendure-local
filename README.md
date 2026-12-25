@@ -107,8 +107,8 @@ configure correctly.
   and the current `block_reason` (why a command was refused, if any) as
   attributes.
 - `switch.<name>_ha_aansturing` -- master per-battery "Home Assistant
-  control" switch. Off means the device is left entirely alone (its own
-  native behavior, whatever that is, is unaffected).
+  control" switch. Off attempts a zero command and releases HA ownership.
+  A failed write is reported; it does not prove the physical device stopped.
 - `number.<name>_commando_vermogen` -- the signed power setpoint (positive =
   discharge, negative = charge) your own automation/HEMS writes to.
 - `binary_sensor.<name>_*` -- command acknowledgement / mismatch indicators.
@@ -120,6 +120,13 @@ configure correctly.
 - **Every command is clamped against live phase data.** No fresh P1
   power/current reading for this battery's phase within the freshness
   window means zero power is allowed, in either direction, full stop.
+  Custom inputs require their own recent report. Default phase inputs may
+  use the known default meter's heartbeat when their values stay unchanged.
+  Invalid, non-finite or future reports cannot validate headroom.
+- **Bounded disconnect recovery.** One dropped keep-alive connection may be
+  retried within the same two-second operation budget. Timeouts are not retried.
+  A failed poll can use the last good device read for at most twenty seconds;
+  missing/future timestamps block, and operator write failures remain visible.
 - **HA-side timeout.** If external instructions stop, the running integration
   attempts a zero command after the timeout. A graceful HA shutdown also
   attempts a zero command. Neither is guaranteed if HA crashes or cannot

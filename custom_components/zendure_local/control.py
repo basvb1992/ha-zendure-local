@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
@@ -33,6 +34,7 @@ from .const import (
     CONF_PHASE_OPERATING_MARGIN_A,
     DEFAULT_MAX_CHARGE_W,
     DEFAULT_MAX_DISCHARGE_W,
+    GRID_NET_POWER,
     GRID_PHASE_CURRENT,
     GRID_PHASE_POWER,
     NOMINAL_PHASE_VOLTAGE_V,
@@ -40,6 +42,7 @@ from .const import (
     OWNERSHIP_HA_CONTROL,
     OWNERSHIP_OFF_SAFE,
     P1_MAX_AGE_SECONDS,
+    TELEMETRY_GRACE_SECONDS,
     PHASE_CURRENT_LIMIT_A,
     PHASE_OPERATING_MARGIN_A,
 )
@@ -207,12 +210,12 @@ class ZendureCommandController:
             self.session_started_at = None
             self.last_instruction_at = None
             self.requested_w = 0.0
-        await self.async_apply()
+        await self.async_apply(raise_on_error=True)
 
     async def async_set_setpoint(self, watts: float) -> None:
         self.requested_w = float(watts)
         self.last_instruction_at = dt_util.utcnow()
-        await self.async_apply()
+        await self.async_apply(raise_on_error=True)
 
     async def async_stop(self) -> None:
         """Operator emergency stop: drop ownership and clear limits."""
@@ -220,7 +223,7 @@ class ZendureCommandController:
         self.session_started_at = None
         self.last_instruction_at = None
         self.requested_w = 0.0
-        await self.async_apply(force_write=True)
+        await self.async_apply(force_write=True, raise_on_error=True)
 
     async def async_set_charge_ceiling_w(self, watts: float) -> None:
         """Write the device's own persisted max-charge power ceiling.
@@ -302,22 +305,23 @@ class ZendureCommandController:
             normalized[normalized_key] = float(clamped)
         self.coordinator.async_update_listeners()
 
-    async def async_apply(self, force_write: bool = False) -> None:
+    async def async_apply(
+        self, force_write: bool = False, raise_on_error: bool = False
+    ) -> None:
         if self._closing:
             return
         target, reason = self._guard(self.requested_w)
         payload = self._build_payload(target)
         changed = payload != self.last_payload
-        if changed or force_write:
-            if not await self._async_write(payload):
-                self._schedule_keepalive()
-                return
+        try:
+            if changed or force_write:
+                if not await self._async_write(payload, raise_on_error=raise_on_error):
+                    return
             self.applied_w = target
-        else:
-            self.applied_w = target
-        self.block_reason = reason
-        self._schedule_keepalive()
-        self.coordinator.async_update_listeners()
+            self.block_reason = reason
+        finally:
+            self._schedule_keepalive()
+            self.coordinator.async_update_listeners()
 
     async def async_close(self) -> None:
         """Return the device to a verified zero-power baseline."""
@@ -385,15 +389,38 @@ class ZendureCommandController:
             return index
         return None
 
+    def _age_s(self, entity_id: str) -> float | None:
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state in ("unknown", "unavailable"):
+            return None
+        try:
+            if not math.isfinite(float(state.state)):
+                return None
+        except (TypeError, ValueError):
+            return None
+        return (
+            dt_util.utcnow()
+            - (getattr(state, "last_reported", None) or state.last_updated)
+        ).total_seconds()
+
+    def _p1_alive(self) -> bool:
+        """Heartbeat of the known default meter; not a validator for custom inputs."""
+        entities = (GRID_NET_POWER, *GRID_PHASE_POWER, *GRID_PHASE_CURRENT)
+        ages = [age for age in map(self._age_s, entities) if age is not None]
+        return any(0 <= age <= P1_MAX_AGE_SECONDS for age in ages)
+
     def _fresh_float(self, entity_id: str) -> float | None:
         state = self.hass.states.get(entity_id)
         if state is None:
             return None
-        age = (
-            dt_util.utcnow()
-            - getattr(state, "last_reported", state.last_updated)
-        ).total_seconds()
-        if age > P1_MAX_AGE_SECONDS:
+        age = self._age_s(entity_id)
+        if age is None or age < 0:
+            return None
+        index = self._phase_index()
+        default_source = index is not None and entity_id in (
+            GRID_PHASE_POWER[index], GRID_PHASE_CURRENT[index]
+        )
+        if age > P1_MAX_AGE_SECONDS and not (default_source and self._p1_alive()):
             return None
         try:
             return float(state.state)
@@ -426,6 +453,16 @@ class ZendureCommandController:
             voltage=NOMINAL_PHASE_VOLTAGE_V,
         )
 
+    def _telemetry_stale(self) -> bool:
+        """Tolerate a failed poll only while the last good device read is recent."""
+        if self.coordinator.last_update_success:
+            return False
+        last_seen = getattr(self.coordinator, "last_seen", None)
+        if last_seen is None:
+            return True
+        age = (dt_util.utcnow() - last_seen).total_seconds()
+        return not 0 <= age <= TELEMETRY_GRACE_SECONDS
+
     def _guard(self, requested: float) -> tuple[float, str]:
         """Reduce a requested setpoint to what is currently safe."""
         if not self.coordinator.profile.actuator_ready:
@@ -434,7 +471,7 @@ class ZendureCommandController:
             return 0.0, BLOCK_CONTROL_DISABLED
         if self._session_expired():
             return 0.0, BLOCK_SESSION_EXPIRED
-        if not self.coordinator.last_update_success:
+        if self._telemetry_stale():
             return 0.0, BLOCK_TELEMETRY_STALE
         if self._has_fault():
             return 0.0, BLOCK_FAULT_LATCHED
@@ -521,12 +558,12 @@ class ZendureCommandController:
                 payload,
             )
         except ZendureLocalError as err:
-            self.last_error = str(err)
+            self.last_error = f"{type(err).__name__}: {err}"
             self.block_reason = BLOCK_WRITE_FAILED
             _LOGGER.error(
                 "Zendure write failed for %s: %s",
                 serial,
-                err,
+                self.last_error,
             )
             if raise_on_error:
                 raise

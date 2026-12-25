@@ -6,7 +6,9 @@ safety envelope, so it is worth exercising directly rather than only
 through static contract assertions.
 """
 
+import asyncio
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -22,6 +24,9 @@ sys.modules[package.__name__] = package
 
 aiohttp = types.ModuleType("aiohttp")
 aiohttp.ClientError = type("ClientError", (Exception,), {})
+aiohttp.ServerDisconnectedError = type(
+    "ServerDisconnectedError", (aiohttp.ClientError,), {}
+)
 aiohttp.ClientSession = object
 sys.modules.setdefault("aiohttp", aiohttp)
 
@@ -254,6 +259,19 @@ class ControllerGuardTests(unittest.IsolatedAsyncioTestCase):
             controller.block_reason,
             const.BLOCK_TELEMETRY_STALE,
         )
+
+    async def test_failed_poll_grace_is_bounded_and_future_reports_are_not_fresh(self):
+        for age, held in ((5, True), (20, True), (20.001, False), (-5, False)):
+            with self.subTest(age=age):
+                coordinator = FakeCoordinator()
+                coordinator.last_seen = _NOW[0] - timedelta(seconds=age)
+                controller = _controller(coordinator)
+                await controller.async_enable(True)
+                await controller.async_set_setpoint(400)
+                coordinator.last_update_success = False
+                await controller.async_apply()
+                self.assertEqual(controller.applied_w, 400.0 if held else 0.0)
+                self.assertEqual(controller.block_reason, const.BLOCK_NONE if held else const.BLOCK_TELEMETRY_STALE)
 
     async def test_fault_neutralizes_the_command(self):
         coordinator = FakeCoordinator()
@@ -542,14 +560,123 @@ class ControllerPayloadTests(unittest.IsolatedAsyncioTestCase):
         coordinator.client.fail = True
         controller = _controller(coordinator)
 
-        await controller.async_enable(True)
-        await controller.async_set_setpoint(300)
+        with self.assertRaises(client_module.ZendureLocalError):
+            await controller.async_enable(True)
 
         self.assertEqual(controller.applied_w, 0.0)
         self.assertEqual(
             controller.block_reason,
             const.BLOCK_WRITE_FAILED,
         )
+
+    async def test_operator_write_failures_are_visible_without_claiming_new_setpoints(self):
+        for operation in ("setpoint", "disable", "stop"):
+            with self.subTest(operation=operation):
+                coordinator = FakeCoordinator()
+                controller = _controller(coordinator)
+                await controller.async_enable(True)
+                await controller.async_set_setpoint(300)
+                previous_payload = controller.last_payload
+                coordinator.client.fail = True
+                with self.assertRaises(client_module.ZendureLocalError):
+                    if operation == "setpoint":
+                        await controller.async_set_setpoint(400)
+                    elif operation == "disable":
+                        await controller.async_enable(False)
+                    else:
+                        await controller.async_stop()
+                self.assertEqual(controller.last_payload, previous_payload)
+                self.assertEqual(controller.block_reason, const.BLOCK_WRITE_FAILED)
+                self.assertIn("ZendureLocalError: write refused", controller.last_error)
+
+
+class HttpResponse:
+    status = 200
+
+    def __init__(self, result, delay=0.0):
+        self.result = result
+        self.delay = delay
+
+    async def __aenter__(self):
+        await asyncio.sleep(self.delay)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def json(self, **kwargs):
+        return self.result
+
+
+class HttpSession:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def request(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return self.responses.pop(0)
+
+    get = request
+    post = request
+
+
+class ClientRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def invoke(self, operation, client):
+        if operation == "report":
+            return await client.async_get_properties()
+        return await client.async_write_properties("test-serial", {
+            "smartMode": 1, "acMode": const.AC_MODE_CHARGE,
+            "inputLimit": 300, "outputLimit": 0,
+        })
+
+    async def test_disconnect_retries_the_same_complete_request(self):
+        for operation in ("report", "write"):
+            session = HttpSession([
+                HttpResponse(aiohttp.ServerDisconnectedError()),
+                HttpResponse({"properties": {"soc": 61}}),
+            ])
+            client = client_module.ZendureLocalClient(session, "test-battery")
+            await self.invoke(operation, client)
+            self.assertEqual(len(session.calls), 2)
+            self.assertEqual(session.calls[0], session.calls[1])
+            if operation == "write":
+                self.assertEqual(session.calls[1][1]["json"]["properties"]["outputLimit"], 0)
+
+    async def test_repeated_disconnects_stop_after_second_attempt(self):
+        for operation in ("report", "write"):
+            session = HttpSession([HttpResponse(aiohttp.ServerDisconnectedError()) for _ in range(2)])
+            client = client_module.ZendureLocalClient(session, "test-battery")
+            with self.assertRaises(client_module.ZendureLocalConnectionError):
+                await self.invoke(operation, client)
+            self.assertEqual(len(session.calls), 2)
+
+    async def test_retry_shares_one_operation_timeout_budget(self):
+        for operation in ("report", "write"):
+            session = HttpSession([
+                HttpResponse(aiohttp.ServerDisconnectedError(), delay=0.1),
+                HttpResponse({"properties": {"soc": 61}}, delay=0.2),
+            ])
+            client = client_module.ZendureLocalClient(session, "test-battery")
+            with patch.object(client_module, "HTTP_TIMEOUT_SECONDS", 0.25):
+                with self.assertRaisesRegex(client_module.ZendureLocalConnectionError, rf"properties/{operation} timed out"):
+                    await self.invoke(operation, client)
+            self.assertEqual(len(session.calls), 2)
+
+    async def test_invalid_write_response_is_not_success(self):
+        client = client_module.ZendureLocalClient(HttpSession([HttpResponse([])]), "test-battery")
+        with self.assertRaises(client_module.ZendureLocalResponseError):
+            await self.invoke("write", client)
+
+    async def test_timeout_names_operation_and_is_not_retried(self):
+        for operation in ("report", "write"):
+            session = HttpSession([HttpResponse(TimeoutError())])
+            client = client_module.ZendureLocalClient(session, "test-battery")
+            with self.assertRaisesRegex(client_module.ZendureLocalConnectionError, rf"properties/{operation} timed out"):
+                await self.invoke(operation, client)
+            self.assertEqual(len(session.calls), 1)
 
 
 class ControllerReadbackTests(unittest.IsolatedAsyncioTestCase):
@@ -600,6 +727,36 @@ class ControllerPhaseSafetyTests(unittest.IsolatedAsyncioTestCase):
     way. These tests pin the arithmetic and, more importantly, the rule
     that no P1 data means no command at all.
     """
+
+    async def test_stale_custom_inputs_cannot_borrow_an_unrelated_default_heartbeat(self):
+        hass = FakeHass()
+        options = {
+            const.CONF_GRID_PHASE_POWER_ENTITY: "sensor.custom_phase_power",
+            const.CONF_GRID_PHASE_CURRENT_ENTITY: "sensor.custom_phase_current",
+        }
+        for entity_id in options.values():
+            hass._values[entity_id] = FakeState(0.0, const.P1_MAX_AGE_SECONDS + 20)
+        controller = _controller(hass=hass, options=options)
+        await controller.async_enable(True)
+        await controller.async_set_setpoint(400)
+        self.assertEqual(controller.applied_w, 0.0)
+        self.assertEqual(controller.block_reason, const.BLOCK_PHASE_DATA_UNAVAILABLE)
+
+    async def test_future_phase_reports_are_not_fresh(self):
+        controller = _controller(hass=FakeHass(age=-5))
+        await controller.async_enable(True)
+        await controller.async_set_setpoint(400)
+        self.assertEqual(controller.applied_w, 0.0)
+        self.assertEqual(controller.block_reason, const.BLOCK_PHASE_DATA_UNAVAILABLE)
+
+    async def test_steady_default_phase_value_uses_its_known_meter_heartbeat(self):
+        hass = FakeHass(phase_power_w=13.0, phase_current_a=0.05, age=const.P1_MAX_AGE_SECONDS + 20)
+        hass._values["sensor.p1_meter_vermogen_2"] = FakeState(40.0, age_seconds=1.0)
+        controller = _controller(hass=hass)
+        await controller.async_enable(True)
+        await controller.async_set_setpoint(400)
+        self.assertEqual(controller.applied_w, 400.0)
+        self.assertEqual(controller.block_reason, const.BLOCK_NONE)
 
     async def test_missing_p1_data_blocks_discharge(self):
         controller = _controller(

@@ -31,6 +31,7 @@ PROFILE_SOLARFLOW_3000_MIX_AC_PLUS = (
 
 DEFAULT_SCAN_INTERVAL_SECONDS = 5
 HTTP_TIMEOUT_SECONDS = 2
+TELEMETRY_GRACE_SECONDS = 20
 
 # Gate 2 of the commissioning runbook requires the canary to start at
 # 300-500 W. These are the defaults for a freshly added battery; the
@@ -80,6 +81,7 @@ GRID_PHASE_POWER = (
     "sensor.p1_meter_power_phase_3",
 )
 PHASE_CURRENT_LIMIT_A = 22.5
+GRID_NET_POWER = "sensor.p1_meter_vermogen_2"
 PHASE_OPERATING_MARGIN_A = 2.5
 NOMINAL_PHASE_VOLTAGE_V = 230.0
 # Switched 2026-09-28 from the old third-party WiFi DSMR reader (which
